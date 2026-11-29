@@ -1,7 +1,10 @@
-import {EditorSelection, Prec} from '@codemirror/state';
+import {EditorSelection, EditorState, Prec} from '@codemirror/state';
 import {keymap} from '@codemirror/view';
-import {isolateHistory} from '@codemirror/commands';
-import {editingBlock, quotePrefix, quoteContinuation} from './live-preview.js';
+import {isolateHistory, redo} from '@codemirror/commands';
+import {syntaxTree} from '@codemirror/language';
+import {editingBlock, quotePrefix} from './live-preview.js';
+import {activeParagraph,commitContinuation} from './preview-state.js';
+import {continuationIndent} from './markdown-indent.js';
 import {element, button} from './studio-ui.js';
 
 export const markdownShortcuts = [
@@ -36,7 +39,7 @@ function inlineChange(state, range, kind) {
     const longest = Math.max(0,...Array.from(text.matchAll(/`+/g), match=>match[0].length));
     const fence = kind === 'math' ? '$$' : '`'.repeat(Math.max(3,longest+1));
     const line = state.doc.lineAt(range.from);
-    const container = quoteContinuation(line,range.from);
+    const container = continuationIndent(state,syntaxTree(state),range.from);
     if (container) {
       const content = text.split('\n').map((part,i)=>i && part.startsWith(container) ? part.slice(container.length) : part).join('\n'+container);
       const before = (range.from > line.from+container.length ? '\n'+container : '') + fence+'\n'+container;
@@ -79,9 +82,7 @@ function inlineChange(state, range, kind) {
   const from = range.from+leading+open.length;
   return {changes:{from:range.from,to:range.to,insert},range:contentSelection(range, from,from+content.length)};
 }
-export function formatMarkdown(view, kind) {
-  if (view.state.readOnly || view.composing) return false;
-  const state = view.state;
+function formatSpec(state, kind) {
   let spec;
   if (kind.startsWith('heading') || ['quote','ordered','unordered'].includes(kind)) {
     const lines = new Map();
@@ -124,7 +125,28 @@ export function formatMarkdown(view, kind) {
     });
     spec = {changes, selection:EditorSelection.create(ranges, state.selection.mainIndex)};
   } else spec = state.changeByRange(range => inlineChange(state,range,kind));
-  const formatted = state.update({...spec, effects:editingBlock.of(true),
+  return spec;
+}
+export function formatMarkdown(view, kind) {
+  if (view.state.readOnly || view.composing) return false;
+  const state = view.state, paragraph = activeParagraph(state);
+  let spec;
+  if (paragraph?.continuation) {
+    const planned = paragraph.continuation.state;
+    const formatted = planned.update(formatSpec(planned,kind));
+    if (!formatted.docChanged) return true;
+    spec = commitContinuation(state,formatted);
+  } else if (paragraph) {
+    // A block shortcut belongs to the new paragraph, even when its source
+    // insertion point is still on the preceding title or formula.
+    const empty = EditorState.create();
+    const draft = empty.update(formatSpec(empty, kind));
+    if (!draft.docChanged) return true;
+    const {anchor, head} = draft.newSelection.main;
+    spec = {changes:{from:paragraph.pos, insert:draft.newDoc},
+      selection:{anchor:paragraph.pos + anchor, head:paragraph.pos + head}};
+  } else spec = formatSpec(state, kind);
+  const formatted = state.update({...spec, effects:[...(spec.effects || []),editingBlock.of(true)],
     annotations:isolateHistory.of('full'), scrollIntoView:true, userEvent:'input.format'});
   view.dispatch(formatted);
   // History otherwise reconstructs the redo selection from the old offsets.
@@ -142,6 +164,7 @@ export class MarkdownShortcuts {
     this.localFiles = localFiles;
     this.extension = Prec.high(keymap.of([
       ...markdownShortcuts.map(([key,,kind]) => ({key,run:view=>formatMarkdown(view,kind)})),
+      {key:'Mod-Shift-z',run:redo},
       {key:'F1',run:()=>{this.open();return true;}}
     ]));
   }

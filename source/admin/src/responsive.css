@@ -24,7 +24,7 @@
 }
 
 @media (max-width:760px) {
-  .writing-studio { --studio-body-size:14px; --studio-body-leading:1.65; font-size:13px; }
+  .writing-studio { --studio-body-size:14px; --studio-body-leading:1.65; --studio-paragraph-gap:.7em; font-size:13px; }
   /* Keep the complete published-entry toolbar on one row. Text labels remain
      accessible; infrequent delete/preview actions use compact visual icons. */
   #nc-root [class*="ToolbarContainer"] { height:auto; min-height:32px; flex-wrap:nowrap; padding-top:env(safe-area-inset-top,0px); }
@@ -107,13 +107,10 @@
   .studio-metadata-origin [class*="DateTimeControl"] { gap:2px; }
   .studio-metadata-origin [class*="DateTimeControl"] > [class*="Buttons"] { margin:0; gap:4px; }
   .studio-metadata-origin [class*="DateTimeControl"] button { min-height:24px; padding:2px 5px; font-size:11px; }
-  .studio-source .cm-editor { font-size:13px; }
+  .writing-studio:not([data-pane-mode=render]) .studio-source .cm-editor { font-size:13px; }
   .studio-typography :is(h1,h2,h3,h4,h5,h6) { margin:.85em 0 .4em; }
-  .studio-typography p { margin-bottom:.7em; }
-  .writing-studio[data-pane-mode=render] .cm-line:empty,
-  .writing-studio[data-pane-mode=render] .cm-line:has(> br:only-child) { min-height:0; line-height:0; font-size:0; }
   .studio-typography :is(th,td) { padding:6px 8px; }
-  .studio-typography blockquote { padding:5px 12px; }
+  .writing-studio { --studio-quote-padding:12px; --studio-quote-block-padding:5px; }
 
   /* The same split gesture uses the vertical axis on narrow screens. */
   .studio-workspace { --studio-divider-size:8px; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,calc((100% - var(--studio-divider-size)) * var(--studio-position))) var(--studio-divider-size) minmax(0,1fr); }
@@ -214,4 +211,4 @@
   .studio-ready .studio-sidebar, .studio-sidebar-backdrop { transition:none!important; }
 }
 
-@media (max-width:760px) { .writing-studio[data-pane-mode=render] .cm-line { padding-inline:8px; } }
+@media (max-width:760px) { .writing-studio { --studio-line-inset:8px; } }

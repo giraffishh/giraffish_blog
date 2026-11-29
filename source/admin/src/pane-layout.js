@@ -37,6 +37,7 @@ export class PaneLayout {
     this.swapAnimations = null;
     this.writePosition(position);
     cancelAnimationFrame(this.restoreFrame);
+    this.restoreFrame = 0;
     return position;
   }
   captureAnchor() {
@@ -102,7 +103,10 @@ export class PaneLayout {
     studio.previewPane.setAttribute('aria-hidden','true');
     if (this.anchor) studio.scrollSync.applyPreview(this.anchor);
     this.writePosition(to);
-    const animate = studio.root.classList.contains('studio-ready') &&
+    // A pointer hit must use the same text layout on pointerdown and mousedown.
+    // Switch to editable preview immediately instead of moving a source row
+    // underneath the first click while the split grid finishes its animation.
+    const animate = studio.mode !== 'render' && studio.root.classList.contains('studio-ready') &&
       !studio.root.classList.contains('studio-resizing') && !reducedMotion() && Math.abs(to-from) > .001;
     if (!animate) { this.settle(); return; }
     const animation = studio.workspace.animate([
@@ -167,17 +171,28 @@ export class PaneLayout {
         studio.scrollSync.applySource(anchor);
         if (studio.mode === 'split') studio.scrollSync.applyPreview(anchor);
       }
-      this.moving = false;
-      studio.root.classList.remove('studio-layout-moving');
-      studio.root.classList.add('studio-ready');
-      studio.scrollSync.schedule();
-      const swap = this.queuedSwap;
-      this.queuedSwap = null;
-      if (swap && studio.mode === 'split') this.swap(swap);
+      this.completeTransition();
     });
+  }
+  completeTransition() {
+    const studio = this.studio;
+    this.moving = false;
+    studio.root.classList.remove('studio-layout-moving');
+    studio.root.classList.add('studio-ready');
+    studio.scrollSync.schedule();
+    const swap = this.queuedSwap;
+    this.queuedSwap = null;
+    if (swap && studio.mode === 'split') this.swap(swap);
   }
   finish() {
     if (!this.moving) return;
+    // The final layout is already on screen. A new gesture now owns scrolling.
+    if (this.restoreFrame) {
+      cancelAnimationFrame(this.restoreFrame);
+      this.restoreFrame = 0;
+      this.completeTransition();
+      return;
+    }
     this.stop();
     this.settle();
   }

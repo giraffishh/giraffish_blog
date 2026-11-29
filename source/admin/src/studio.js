@@ -517,8 +517,8 @@ export class WritingStudio {
     this.showSidebar(this.activeSide);
     if (data.blocks) {
       const restoreFocus = this.checkboxFocusAfterRender();
-      if (this.appliedBlocks !== data.blocks) {
-        this.appliedBlocks = data.blocks;
+      const preview = this.source.state.field(livePreview);
+      if ((preview.pendingBlocks ?? preview.blocks) !== data.blocks) {
         this.source.dispatch({effects: renderedBlocks.of(data.blocks)});
       }
       if ((this.mode === 'split' || this.paneLayout?.moving) && this.previewBlocks !== data.blocks) {

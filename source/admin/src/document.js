@@ -61,6 +61,47 @@ function texDelimiters(md) {
   }, {alt:['paragraph', 'reference', 'blockquote', 'list']});
 }
 
+// markdown-it omits empty rows at quote boundaries. Recover the uncovered
+// source lines without changing the Markdown or touching the contents of a fence.
+function quoteBlankLines(md) {
+  md.core.ruler.after('block', 'quote_blank_lines', state => {
+    if (!state.tokens.some(token => token.type === 'blockquote_open')) return;
+    const lines = state.src.split('\n'), output = [], quotes = [];
+    let blockStart = 0;
+    function fillGap(quote, end) {
+      for (let line = quote.next; line < end; line++) {
+        if (!/^[\t ]*(?:>[\t ]*)+$/.test(lines[line])) continue;
+        const blank = new state.Token('quote_blank', 'div', 0);
+        blank.block = true;
+        blank.level = quote.level + 1;
+        blank.map = [line, line + 1];
+        blank.attrSet('class', 'studio-quote-blank');
+        blank.attrSet('aria-hidden', 'true');
+        blank.attrSet('data-quote-row', String(line - blockStart));
+        output.push(blank);
+      }
+    }
+    for (const token of state.tokens) {
+      if (token.level === 0 && token.map) blockStart = token.map[0];
+      const quote = quotes.at(-1);
+      if (token.type === 'blockquote_close') {
+        fillGap(quote, quote.end);
+        quotes.pop();
+      } else if (quote && token.level === quote.level + 1 && token.map) {
+        fillGap(quote, token.map[0]);
+        quote.next = token.map[1];
+      }
+      output.push(token);
+      if (token.type === 'blockquote_open') {
+        quotes.push({level:token.level, next:token.map[0], end:token.map[1]});
+      }
+    }
+    state.tokens = output;
+  });
+  md.renderer.rules.quote_blank = (tokens, i, options, env, renderer) =>
+    '<div' + renderer.renderAttrs(tokens[i]) + '><br></div>\n';
+}
+
 export const markdown = new MarkdownIt({
   html: true,
   highlight: highlightCode,
@@ -68,7 +109,7 @@ export const markdown = new MarkdownIt({
   breaks: true,
   typographer: true,
   quotes: '“”‘’'
-}).use(math, {...mathOptions}).use(texDelimiters).use(fluidTags);
+}).use(math, {...mathOptions}).use(texDelimiters).use(fluidTags).use(quoteBlankLines);
 function parseDocument(text) {
   const env = {};
   return {

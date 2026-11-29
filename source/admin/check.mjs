@@ -196,8 +196,8 @@ for(const [language,code] of fences) {
     for (let click = 0; click < 2; click++) {
       view.dispatch({selection:{anchor:0}});
       continueAtDocumentEnd(view);
-      assert.equal(view.state.doc.toString(), expected);
-      assert.equal(view.state.selection.main.head, expected.length);
+      assert.equal(view.state.doc.toString(), source);
+      assert.equal(view.state.selection.main.head, source.length);
       const preview = view.state.field(livePreview);
       for (const block of blocks) {
         let stillRendered = false;
@@ -206,14 +206,14 @@ for(const [language,code] of fences) {
         });
         assert.ok(stillRendered, 'Appending must keep the preceding block rendered');
       }
-      assert.ok(hasEndRow(view.state));
+      assert.equal(hasEndRow(view.state), source === '' || source.endsWith('\n'));
     }
     view.dispatch(view.state.replaceSelection('Next'));
     assert.equal(view.state.doc.toString(), expected + 'Next');
     assert.equal(hasEndRow(view.state), false);
   }
 }
-// A pending automatic conversion may shorten source before a new EOF paragraph.
+// Preparing a paragraph must not trigger formatting or modify the saved document.
 {
   const {FormulaFormatter} = await import('./src/formula-formatter.js');
   const {livePreview, renderMode, renderedBlocks, continueAtDocumentEnd} = await import('./src/live-preview.js');
@@ -228,9 +228,9 @@ for(const [language,code] of fences) {
   view.dispatch({effects:[renderedBlocks.of(blocks), renderMode.of(true)]});
   formatter.mode = 'dollar';
   continueAtDocumentEnd(view);
-  const last = view.state.field(livePreview).blocks.at(-1);
-  assert.equal(view.state.sliceDoc(last.from, last.to), 'Last paragraph');
-  assert.equal(view.state.doc.toString(), 'Before $x$.\n\nLast paragraph\n\n');
+  assert.equal(view.state.doc.toString(), source);
+  view.dispatch(view.state.replaceSelection('Next'));
+  assert.equal(view.state.doc.toString(), 'Before $x$.\n\nLast paragraph\n\nNext');
 }
 // Toggle the clicked occurrence while preserving unrelated Fluid parameters.
 {
@@ -253,16 +253,21 @@ for(const [language,code] of fences) {
 // Vertical navigation skips hidden paragraph separators without changing the
 // document, while preserving meaningful blank lines inside editable blocks.
 {
-  const {livePreview,renderedBlocks,renderMode,editingBlock,moveRenderedLine}=await import('./src/live-preview.js');
+  const {livePreview,renderedBlocks,renderMode,editingBlock,moveRenderedLine,movePreviewChar,movePreviewBoundary,previewNewline}=await import('./src/live-preview.js');
+  const {Direction} = await import('@codemirror/view');
   const {EditorSelection}=await import('@codemirror/state');
+  const {history,undo} = await import('@codemirror/commands');
   const doc='## Heading\n\nBody\n\n## Next\n\n$$\nx=1\n$$\n\nEnd';
   const create=(position, document=doc)=>{
     const blocks=new DocumentAnalysis().analyze(document).blocks;
     const view={
-      state:EditorState.create({doc:document,selection:{anchor:position},extensions:[livePreview]}),
+      state:EditorState.create({doc:document,selection:{anchor:position},extensions:[sourceMarkdown(),livePreview,history()]}),
+      textDirectionAt:()=>Direction.LTR,
+      moveByChar:(range,forward)=>EditorSelection.cursor(Math.max(0,Math.min(document.length,range.head+(forward?1:-1)))),
       contentDOM:{getBoundingClientRect:()=>({left:20})},defaultCharacterWidth:8,
       coordsAtPos:position=>{const line=view.state.doc.lineAt(position);return {left:20+(position-line.from)*8,top:line.number*24,bottom:line.number*24+20};},
       posAtCoords:({x,y})=>{const line=view.state.doc.line(Math.max(1,Math.min(view.state.doc.lines,Math.floor(y/24))));return Math.min(line.to,line.from+Math.max(0,Math.round((x-20)/8)));},
+      posAndSideAtCoords:coords=>({pos:view.posAtCoords(coords),assoc:1}),
       moveToLineBoundary:(range,forward)=>{const line=view.state.doc.lineAt(range.head);return EditorSelection.cursor(forward?line.to:line.from);},
       moveVertically:()=>assert.fail('Cross-block movement must not use native pixel scanning'),
       dispatch:tr=>{view.state=(tr.state?tr:view.state.update(tr)).state;}
@@ -285,6 +290,22 @@ for(const [language,code] of fences) {
     assert.equal(moveRenderedLine(view,forward),false);
   }
   const view=create(3);
+  const sameBlock = create(2,'Alpha\n\nBeta');
+  const originalDecorations = sameBlock.state.field(livePreview).decorations;
+  for (const selection of [{anchor:3},{anchor:1,head:4},{anchor:5}]) {
+    sameBlock.dispatch({selection});
+    assert.equal(sameBlock.state.field(livePreview).decorations,originalDecorations,
+      'Caret/selection motion inside an unchanged block reuses its decorations');
+  }
+  sameBlock.dispatch({selection:{anchor:8}});
+  assert.notEqual(sameBlock.state.field(livePreview).decorations,originalDecorations,
+    'Crossing a block boundary still updates the editable block');
+  const quoteMovement = create(2,'> Alpha\n> Beta');
+  const quoteDecorations = quoteMovement.state.field(livePreview).decorations;
+  moveRenderedLine(quoteMovement,true);
+  assert.equal(quoteMovement.state.doc.lineAt(quoteMovement.state.selection.main.head).number,2);
+  assert.equal(quoteMovement.state.field(livePreview).decorations,quoteDecorations,
+    'Moving between already visible quote rows needs no reveal/rebuild cycle');
   view.posAtCoords=()=>doc.length; // Simulate stale/zero-height layout coordinates.
   moveRenderedLine(view,true);
   assert.equal(view.state.selection.main.head,view.state.doc.line(3).to);
@@ -298,16 +319,19 @@ for(const [language,code] of fences) {
   view.composing=true;
   assert.equal(moveRenderedLine(view,true),false,'Do not interrupt composition');
   const separated = create(1, 'First\n\n \n\nSecond\n\n');
-  moveRenderedLine(separated,true);
+  for (const n of [3,4,5]) {
+    moveRenderedLine(separated,true);
+    assert.equal(separated.state.doc.lineAt(separated.state.selection.main.head).number,n);
+  }
   assert.equal(separated.state.doc.lineAt(separated.state.selection.main.head).text,'Second');
   let preservesSpacing = false;
   separated.state.field(livePreview).decorations.between(0,separated.state.doc.length,(from,to,decoration)=>{
-    if (decoration.spec.attributes?.class === 'studio-preview-paragraph') preservesSpacing = true;
+    if (decoration.spec.class === 'studio-preview-paragraph') preservesSpacing = true;
   });
   assert.ok(preservesSpacing,'Entering a paragraph by keyboard preserves its spacing');
 
   moveRenderedLine(separated,true);
-  assert.equal(separated.state.doc.lineAt(separated.state.selection.main.head).text,'Second','Do not expose trailing separators');
+  assert.equal(separated.state.doc.lineAt(separated.state.selection.main.head).number,7,'Explicit trailing blank rows stay reachable');
   const code = create(9, '```txt\none\n\ntwo\n```');
   moveRenderedLine(code,true);
   assert.equal(code.state.doc.lineAt(code.state.selection.main.head).number,3,'Blank code lines remain navigable');
@@ -320,8 +344,160 @@ for(const [language,code] of fences) {
   pendingParse.dispatch({changes:{from:5,insert:'\n\n'},selection:{anchor:7}});
   moveRenderedLine(pendingParse,false);
   assert.equal(pendingParse.state.doc.lineAt(pendingParse.state.selection.main.head).text,'First','New paragraph separators stay hidden while parsing catches up');
-
-
+  const quoted = '## Title\n\n> QQQ\n> \n> sdf\n\n> > nested\n\nEnd';
+  const q = create(quoted.indexOf('sdf'), quoted);
+  const empty = q.state.doc.line(4).to, firstEnd = q.state.doc.line(3).to;
+  for (const [right, expected] of [[false,empty],[false,firstEnd],[true,empty],[true,quoted.indexOf('sdf')]]) {
+    assert.equal(movePreviewChar(q,right),true);
+    assert.equal(q.state.selection.main.head,expected);
+  }
+  q.posAtCoords=()=>0; // A physical hit on the gutter must land after every hidden marker.
+  for (const [down,expected] of [[false,empty],[false,quoted.indexOf('QQQ')],[true,empty],[true,quoted.indexOf('sdf')],[true,q.state.doc.line(6).from],[true,quoted.indexOf('nested')]]) {
+    moveRenderedLine(q,down,true);
+    assert.equal(q.state.selection.main.head,expected);
+    assert.equal(q.state.selection.main.anchor,quoted.indexOf('sdf'));
+  }
+  q.dispatch({selection:{anchor:firstEnd}});
+  movePreviewChar(q,true,true);
+  assert.equal(q.state.selection.main.anchor,firstEnd);
+  assert.equal(q.state.selection.main.head,empty);
+  assert.equal(q.state.doc.toString(),quoted);
+  const virtual = create(0, 'Alpha');
+  for (const source of ['> Quote','> > Quote','> > > Quote','## Heading']) for (const extend of [false,true]) {
+    const view=create(source.length,source);
+    assert.ok(movePreviewBoundary(view,false,extend));
+    assert.equal(view.state.selection.main.head,source.lastIndexOf(' ')+1);
+    if (extend) assert.equal(view.state.selection.main.anchor,source.length);
+    else {
+      previewNewline(view);
+      assert.equal(view.state.doc.toString(),source,'Home then Enter must not split hidden quote/heading markers');
+    }
+  }
+  for (const source of ['> abc','> A\n> abc','> > abc','> abc\n','> ',
+    'Alpha','## Heading','- Item','1. Item','```\nx\n```','$$\nx=1\n$$','\\[\nx=1\n\\]']) {
+    const position = source.trimEnd().length;
+    const quote = create(position,source);
+    for (let i=0;i<6;i++) {
+      assert.ok(moveRenderedLine(quote,true));
+      assert.ok(quote.state.field(livePreview).paragraph.active);
+      assert.equal(quote.state.doc.toString(),source);
+      assert.ok(moveRenderedLine(quote,false));
+      assert.equal(quote.state.selection.main.head,position);
+    }
+    moveRenderedLine(quote,true);
+    quote.dispatch(quote.state.replaceSelection('Outside'));
+    assert.equal(quote.state.doc.toString(),source.replace(/\n+$/,'') + '\n\nOutside');
+  }
+  const {previewRowVisible,previewPointer} = await import('./src/preview-state.js');
+  const prefix = '> kasjdf\n> aksdjfh\n\ndf\n\ndf';
+  const sample = prefix + '\n\n\n\n\n> ';
+  const gap = create(prefix.length,sample);
+  const expected = [8,9,10];
+  const expectedRows = () => {
+    const drawn = [], reachable = [];
+    const {state} = gap;
+    for (const d=state.field(livePreview).decorations.iter();d.value;d.next()) {
+      if (d.value.spec.class === 'studio-preview-empty') drawn.push(state.doc.lineAt(d.from).number);
+    }
+    for (let n=7;n<state.doc.lines;n++) {
+      if (previewRowVisible(state,state.doc.line(n))) reachable.push(n);
+    }
+    assert.deepEqual(drawn,expected);
+    assert.deepEqual(reachable,expected);
+    assert.equal(state.doc.toString(),sample);
+  };
+  for (const extend of [false,true]) for (const down of [true,false]) {
+    const path = down ? [...expected,gap.state.doc.lines] : [...expected].reverse().concat(6);
+    for (const n of path) {
+      moveRenderedLine(gap,down,extend);
+      assert.equal(gap.state.doc.lineAt(gap.state.selection.main.head).number,n);
+      if (extend) assert.equal(gap.state.selection.main.anchor,prefix.length);
+      expectedRows();
+    }
+  }
+  gap.dispatch({effects:editingBlock.of(false)}); expectedRows();
+  gap.dispatch({effects:previewPointer.of({active:true})}); expectedRows();
+  gap.dispatch({effects:previewPointer.of({active:false,edit:true})}); expectedRows();
+  for (const soft of [false,true]) for (const source of ['Alpha\n\nBeta', '> A\n\nAlpha\n\n> B']) {
+    const start = source.indexOf('Alpha') + 5, pending = create(start,source);
+    for (let i=0;i<12;i++) {
+      previewNewline(pending,soft);
+      previewNewline(pending,soft);
+      assert.equal(pending.state.doc.toString(),source);
+      moveRenderedLine(pending,false);
+      moveRenderedLine(pending,true);
+      assert.equal(pending.state.field(livePreview).paragraph.active,true);
+      assert.equal(pending.state.doc.toString(),source);
+    }
+    pending.dispatch(pending.state.replaceSelection('Next'));
+    const expected = source.slice(0,start) + (soft ? '\n' : '\n\n') + 'Next' + source.slice(start);
+    assert.equal(pending.state.doc.toString(),expected);
+  }
+  // Repeated Enter/Shift+Enter and navigation cannot accumulate empty quote
+  // markers, list items or Markdown separators. Only real input commits them.
+  for (const soft of [false,true]) for (const [source,prefix] of [
+    ['Alpha',''],['## Heading',''],['> Quote','> '],['> > Nested','> > '],
+    ['- Item','  '],['10. Item','    '],['> - Item','>   '],
+    ['- Top\n  - Child','    '],['```\nx\n```',''],['$$\nx=1\n$$','']
+  ]) {
+    const pending = create(source.length,source);
+    for (let i=0;i<12;i++) {
+      previewNewline(pending,soft);
+      assert.equal(pending.state.doc.toString(),source,source);
+      moveRenderedLine(pending,false);
+      moveRenderedLine(pending,true);
+      assert.ok(pending.state.field(livePreview).paragraph.active,source);
+      assert.equal(pending.state.doc.toString(),source);
+    }
+    pending.dispatch(pending.state.replaceSelection('Next'));
+    assert.equal(pending.state.doc.toString(),source + (soft ? '\n'+prefix : '\n\n') + 'Next',source);
+    undo(pending);
+    assert.equal(pending.state.doc.toString(),source,'Undo includes the committed container and its separators');
+  }
+  const endQuote = create(7,'> Quote');
+  previewNewline(endQuote);
+  moveRenderedLine(endQuote,true);
+  assert.ok(!endQuote.state.field(livePreview).paragraph.continuation,'Down from the last empty quote row leaves the quote');
+  endQuote.dispatch(endQuote.state.replaceSelection('Outside'));
+  assert.equal(endQuote.state.doc.toString(),'> Quote\n\nOutside');
+  for (const extend of [false, true]) {
+    const wrap = create(10, 'ABCDEFGH\n\nEnd');
+    wrap.posAndSideAtCoords = () => ({pos:4, assoc:1}); // Start of the last visual row.
+    moveRenderedLine(wrap,false,extend);
+    assert.equal(wrap.state.selection.main.head,4);
+    assert.equal(wrap.state.selection.main.assoc,1);
+  }
+  previewNewline(virtual);
+  movePreviewChar(virtual,true);
+  assert.equal(virtual.state.selection.main.head,0);
+  assert.equal(virtual.state.field(livePreview).paragraph.active,false);
+}
+// Quote prefix normalization follows parsed Markdown and joins the input's undo step.
+{
+  const {quoteEditing,livePreview,renderMode} = await import('./src/live-preview.js');
+  const {history,undo,redo} = await import('@codemirror/commands');
+  const existing = EditorState.create({doc:'>abc',selection:{anchor:4},extensions:[sourceMarkdown(),quoteEditing]});
+  const typed = existing.update(existing.replaceSelection('d'),{userEvent:'input.type'}).state;
+  assert.equal(typed.doc.toString(),'> abcd');
+  assert.equal(typed.selection.main.head,6);
+  for (const enabled of [false,true]) for (const [input,expected] of [
+    ['>abc','> abc'],['>>abc','> > abc'],['>','> '],
+    ['> a\n>b\n>\n>>c','> a\n> b\n> \n> > c'],
+    ['- >abc','- > abc'],['> a > b','> a > b'],
+    ['~~~md\n>literal\n~~~','~~~md\n>literal\n~~~'],
+    ['>~~~md\n> >literal\n>~~~','> ~~~md\n> >literal\n> ~~~'],
+    ['\x60>abc\x60\n\n\\>literal','\x60>abc\x60\n\n\\>literal'],
+    ['<div>\n>literal\n</div>','<div>\n>literal\n</div>']
+  ]) {
+    const view = {state:EditorState.create({extensions:[sourceMarkdown(),livePreview,quoteEditing,history()]}),
+      dispatch:tr=>{view.state=(tr.state ? tr : view.state.update(tr)).state;}};
+    view.dispatch({effects:renderMode.of(enabled)});
+    view.dispatch(view.state.update(view.state.replaceSelection(input),{userEvent:'input.paste'}));
+    assert.equal(view.state.doc.toString(),expected);
+    assert.equal(view.state.selection.main.head,expected.length);
+    undo(view); assert.equal(view.state.doc.length,0);
+    redo(view); assert.equal(view.state.doc.toString(),expected);
+  }
 }
 // Shared formatting commands: toggles, selection/caret placement and undo in both modes.
 {
@@ -330,7 +506,7 @@ for(const [language,code] of fences) {
   const {EditorSelection} = await import('@codemirror/state');
   const {livePreview,renderMode,renderedBlocks} = await import('./src/live-preview.js');
   function editor(doc, from=0, to=doc.length, render=false) {
-    const view={state:EditorState.create({doc,selection:{anchor:from,head:to},extensions:[history(),livePreview]}),
+    const view={state:EditorState.create({doc,selection:{anchor:from,head:to},extensions:[sourceMarkdown(),history(),livePreview]}),
       dispatch:tr=>{view.state=(tr.state ? tr : view.state.update(tr)).state;}};
     view.dispatch({effects:[renderedBlocks.of(new DocumentAnalysis().analyze(doc).blocks),renderMode.of(render)]});
     return view;
@@ -404,22 +580,100 @@ for(const [language,code] of fences) {
   assert.equal(formatMarkdown(locked,'bold'),false);
   assert.equal(new Set(markdownShortcuts.map(s=>s[0])).size,markdownShortcuts.length);
 }
-// Preview Enter creates paragraphs, but preserves literal blocks and list continuation.
+// Exercise the same list operations in the source/split editor and live preview.
 {
-  const {previewNewline,livePreview,renderMode} = await import('./src/live-preview.js');
+  const {indentMarkdown} = await import('./src/markdown-indent.js');
+  const {livePreview,renderMode,previewNewline,previewBackspace} = await import('./src/live-preview.js');
   const {history,undo} = await import('@codemirror/commands');
+  const editor = (marked, enabled) => {
+    const state = EditorState.create({doc:marked.replace('§',''),selection:{anchor:marked.indexOf('§')},
+      extensions:[sourceMarkdown(),livePreview,history()]});
+    const view = {state,dispatch:t=>{view.state=(t.state ? t : view.state.update(t)).state;}};
+    view.dispatch({effects:renderMode.of(enabled)});
+    return view;
+  };
+  for (const enabled of [false,true]) {
+    for (const [original,indent,sibling] of [
+      ['- One§','  ','- '],['10) One§','    ','11) '],
+      ['- [x] Done§','  ','- [ ] '],['> 9. One§','>    ','> 10. '],
+      ['- Top\n  - Child§','    ','  - ']
+    ]) {
+      const view = editor(original,enabled), text = original.replace('§','');
+      assert.ok(previewNewline(view,true));
+      assert.equal(view.state.doc.toString(),enabled ? text : text + '\n' + indent);
+      assert.ok(previewBackspace(view));
+      assert.equal(view.state.doc.toString(),text);
+      previewNewline(view,true);
+      view.dispatch(view.state.replaceSelection('continued'));
+      assert.ok(previewNewline(view));
+      const continued = text + '\n' + indent + 'continued';
+      assert.equal(view.state.doc.toString(),continued + (enabled ? '' : '\n' + sibling));
+      view.dispatch(view.state.replaceSelection('Next'));
+      assert.equal(view.state.doc.toString(),continued + '\n' + sibling + 'Next');
+    }
+    for (const [original,expected] of [
+      ['10. Root\n11. Child§','10. Root\n    11. Child'],
+      ['> - Root\n> - Child§\n>   more\n>   - Nested','> - Root\n>   - Child\n>     more\n>     - Nested'],
+      ['- Root\n- Child\n  more§','- Root\n  - Child\n    more']
+    ]) {
+      const view = editor(original,enabled);
+      assert.ok(indentMarkdown(view)); assert.equal(view.state.doc.toString(),expected);
+      assert.ok(indentMarkdown(view,true)); assert.equal(view.state.doc.toString(),original.replace('§',''));
+      assert.equal(view.state.selection.main.head,original.indexOf('§'));
+      undo(view); assert.equal(view.state.doc.toString(),expected);
+    }
+    for (const soft of [false,true]) {
+      const fence = editor('> ~~~\n>   code§\n> ~~~',enabled);
+      assert.ok(previewNewline(fence,soft));
+      assert.equal(fence.state.doc.toString(),'> ~~~\n>   code\n>   \n> ~~~');
+    }
+    for (const [original,expected] of [
+      ['- A\n- §','- A\n\nX'],['> - A\n> - §','> - A\n>\n> X'],
+      ['- [x] A\n- [ ] §','- [x] A\n\nX'],['1. A\n2. §\n3. B','1. A\n\nX\n\n3. B']
+    ]) {
+      const view = editor(original,enabled);
+      assert.ok(previewNewline(view));
+      view.dispatch(view.state.replaceSelection('X'));
+      assert.equal(view.state.doc.toString(),expected);
+      assert.ok(!markdown.render(expected).includes('A<br>\nX'));
+    }
+    const emptyBreak = editor('10. A§',enabled);
+    previewNewline(emptyBreak,true); previewNewline(emptyBreak);
+    assert.equal(emptyBreak.state.doc.toString(),enabled ? '10. A' : '10. A\n11. ');
+    emptyBreak.dispatch(emptyBreak.state.replaceSelection('B'));
+    assert.equal(emptyBreak.state.doc.toString(),'10. A\n11. B');
+    const unlist = editor('- A\n- §B',enabled);
+    assert.ok(previewBackspace(unlist));
+    assert.equal(unlist.state.doc.toString(),'- A\n\nB');
+    const group = editor('> 9. A\n> 10. B§\n> 11. C\n\nTail',enabled);
+    const first = group.state.doc.line(2).from, end = group.state.doc.line(4).from;
+    group.dispatch({selection:{anchor:end,head:first}});
+    assert.ok(indentMarkdown(group));
+    assert.equal(group.state.doc.toString(),'> 9. A\n>    10. B\n>    11. C\n\nTail');
+    assert.ok(group.state.selection.main.anchor > group.state.selection.main.head);
+    assert.ok(indentMarkdown(group,true));
+    assert.equal(group.state.doc.toString(),'> 9. A\n> 10. B\n> 11. C\n\nTail');
+    const renumber = editor('8. A\n   more§\n9. B\n10. C',enabled);
+    previewNewline(renumber);
+    assert.equal(renumber.state.doc.toString(),enabled ? '8. A\n   more\n9. B\n10. C' : '8. A\n   more\n9. \n10. B\n11. C');
+    renumber.dispatch(renumber.state.replaceSelection('Next'));
+    assert.equal(renumber.state.doc.toString(),'8. A\n   more\n9. Next\n10. B\n11. C');
+  }
+}
+// Boundary paragraphs and container continuations stay provisional. Splitting
+// existing text and editing literal blocks changes the source immediately.
+{
+  const {previewNewline,livePreview,renderMode,quoteEditing} = await import('./src/live-preview.js');
+  const {history,undo,redo,insertNewlineAndIndent} = await import('@codemirror/commands');
   const cases = [
     ['## §',''], ['###§',''], ['##   ###§',''], ['前文\n\n## §\n\n后文','前文\n\n\n\n后文'],
     ['```md\n## §\n```','```md\n## \n\n```'],
-    ['正文§','正文\n\n'], ['前§后','前\n\n后'], ['## 标题§','## 标题\n\n'],
-    ['正文\n\n§','正文\n\n\n'], ['§','\n'],
-    ['- 第一项§','- 第一项\n- '], ['1. 第一项§','1. 第一项\n2. '],
-    ['> 引用§','> 引用\n> '],
+    ['前§后','前\n\n后'],
+    ['- 第一项§','- 第一项'], ['1. 第一项§','1. 第一项'],
+    ['> 引用§','> 引用'],
     ['```js\nvalue§\n```','```js\nvalue\n\n```'],
     ['$$\nx_t=1§\n$$','$$\nx_t=1\n\n$$'],
-    ['\\[\nx_t=1§\n\\]','\\[\nx_t=1\n\n\\]'],
-    ['$$\nx=1\n$$§','$$\nx=1\n$$\n\n'],
-    ['```\n$$\n```\n\n正文§','```\n$$\n```\n\n正文\n\n']
+    ['\\[\nx_t=1§\n\\]','\\[\nx_t=1\n\n\\]']
   ];
   function editor(marked, enabled=true) {
     const pos=marked.indexOf('§'), doc=marked.replace('§','');
@@ -433,20 +687,167 @@ for(const [language,code] of fences) {
     undo(view);assert.equal(view.state.doc.toString(),marked.replace('§',''));
   }
   for (const block of ['$$\nx=1\n$$', '\\[\nx=1\n\\]', '## 标题', '正文']) {
-    for (const before of ['', '前文\n\n']) {
+    for (const before of ['', '前文\n\n', '前文\n\n\n\n']) {
       const view = editor(before + '§' + block);
-      assert.equal(previewNewline(view), true);
-      assert.equal(view.state.doc.lineAt(view.state.selection.main.head).text, '');
-      const typed = view.state.update(view.state.replaceSelection('补充说明'));
-      assert.equal(typed.newDoc.toString(), before + '补充说明\n\n' + block);
+      for (let i = 0; i < 3; i++) {
+        previewNewline(view);
+        previewNewline(view);
+        assert.equal(view.state.doc.toString(), before + block);
+        view.dispatch({selection:{anchor:before.length}});
+        assert.equal(view.state.field(livePreview).paragraph.active,false);
+      }
+      previewNewline(view);
+      view.dispatch(view.state.replaceSelection('补充说明'));
+      const pos = before.endsWith('\n\n\n') ? before.length - 1 : before.length;
+      const expected = before.slice(0, pos) + '补充说明\n\n' + block;
+      assert.equal(view.state.doc.toString(), expected);
+      assert.equal(view.state.selection.main.head, pos + '补充说明'.length);
       undo(view);
       assert.equal(view.state.doc.toString(), before + block);
-      assert.equal(view.state.selection.main.head, before.length);
+      redo(view);
+      assert.equal(view.state.doc.toString(), expected);
     }
   }
+  const {formatMarkdown} = await import('./src/markdown-shortcuts.js');
+  for (const [marked,input,expected] of [
+    ['正文§','X','正文\n\nX'], ['## 标题§','X','## 标题\n\nX'],
+    ['## §标题 ##','X','X\n\n## 标题 ##'], ['## 标题§ ##','X','## 标题 ##\n\nX'],
+    ['$$\nx=1\n$$§','X','$$\nx=1\n$$\n\nX'],
+    ['正文\n\n§','X','正文\n\nX'], ['§','X','X'],
+    ['§正文','X\n\n','X\n\n正文']
+  ]) {
+    const view = editor(marked);
+    previewNewline(view);
+    assert.equal(view.state.doc.toString(), marked.replace('§',''));
+    view.dispatch(view.state.replaceSelection(input));
+    assert.equal(view.state.doc.toString(), expected);
+  }
+  const title = editor('## 原标题§');
+  previewNewline(title);
+  formatMarkdown(title,'unordered');
+  title.dispatch(title.state.replaceSelection('条目'));
+  assert.equal(title.state.doc.toString(),'## 原标题\n\n- 条目');
+  const indented = editor('正文§\n\n后文');
+  previewNewline(indented);
+  indented.dispatch(indented.state.replaceSelection('  '));
+  indented.dispatch(indented.state.replaceSelection('正文'));
+  assert.equal(indented.state.doc.toString(),'正文\n\n  正文\n\n后文','Typing after indentation must reuse its paragraph');
+  const changeMode = editor('§正文');
+  previewNewline(changeMode);
+  changeMode.dispatch({effects:renderMode.of(false)});
+  assert.equal(changeMode.state.field(livePreview).paragraph,null);
+  assert.equal(changeMode.state.doc.toString(),'正文');
   const soft=editor('前§后'); previewNewline(soft,true);assert.equal(soft.state.doc.toString(),'前\n后');
   const plain=editor('正文§',false);assert.equal(previewNewline(plain),false);assert.equal(plain.state.doc.toString(),'正文');
   const exiting=editor('- 第一项\n- §');previewNewline(exiting);assert.ok(!exiting.state.doc.toString().endsWith('- '));
+  for (const marked of ['§',' \t§','正文\n\n§','正文\n\n \t§','> §','> > §','- §','> - §']) {
+    const view=editor(marked);
+    previewNewline(view);
+    const settled=view.state.doc.toString();
+    for(let i=0;i<12;i++) {
+      previewNewline(view);
+      previewNewline(view,true);
+    }
+    assert.ok(view.state.doc.length<=settled.length,marked+' cannot add empty source rows');
+  }
+  for (const [marked,hard,soft] of [
+    ['> §Text','> X\n> Text','> X\n> Text'],
+    ['> > §Text','> > X\n> > Text','> > X\n> > Text'],
+    ['- §Item','- X\n- Item','- X\n  Item'],
+    ['- [ ] §Task','- [ ] X\n- [ ] Task','- [ ] X\n  Task'],
+    ['> > - [x] §Task','> > - [x] X\n> > - [ ] Task','> > - [x] X\n> >   Task'],
+    ['10. §Item','10. X\n11. Item','10. X\n    Item'],
+    ['> - §Item','> - X\n> - Item','> - X\n>   Item'],
+    ['> A\n> §B','> A\n> X\n> B','> A\n> X\n> B']
+  ]) for (const isSoft of [false,true]) {
+    const view=editor(marked), original=marked.replace('§','');
+    previewNewline(view,isSoft);
+    assert.equal(view.state.doc.toString(),original);
+    view.dispatch(view.state.replaceSelection('X'));
+    assert.equal(view.state.doc.toString(),isSoft ? soft : hard);
+    undo(view); assert.equal(view.state.doc.toString(),original);
+    view.dispatch({selection:{anchor:marked.indexOf('§')}});
+    for (let i=0;i<12;i++) previewNewline(view,isSoft);
+    assert.equal(view.state.doc.toString(),original);
+    view.dispatch(view.state.replaceSelection('X'));
+    const start=original.lastIndexOf('\n',marked.indexOf('§'))+1;
+    const before=original.slice(0,start), after=original.slice(start);
+    assert.equal(view.state.doc.toString(),isSoft ? soft : before.replace(/\n$/,'\n\n')+'X\n\n'+after);
+  }
+  // Literal block content is the deliberate exception; source/split editors
+  // also retain their normal direct Markdown behavior.
+  for (const marked of ['```\ntext§\n```','$$\nx=1§\n$$','> $$\n> x=1§\n> $$']) {
+    const view=editor(marked), lines=view.state.doc.lines;
+    for(let i=0;i<4;i++) previewNewline(view,i%2===0);
+    assert.equal(view.state.doc.lines,lines+4);
+    assert.equal(view.state.field(livePreview).paragraph,null);
+  }
+  // Include positions inside markers/padding, as native selection and stale
+  // pointer coordinates can briefly put a preview caret there.
+  for (const doc of ['Alpha\n\nBeta','> A\n> B','> A\n> > BC','- AB\n- CD',
+    '- [ ] AB\n- [ ] CD','> - A\n>   BC','- A\n  > BC','10. A\n    > BC',
+    '> A\n\n\n> B','- A\n  BC']) {
+    for (let at=0;at<=doc.length;at++) for (const soft of [false,true]) {
+      const view={state:EditorState.create({doc,selection:{anchor:at},extensions:[sourceMarkdown(),livePreview,quoteEditing]}),
+        dispatch:tr=>{view.state=(tr.state ? tr : view.state.update(tr)).state;}};
+      view.dispatch({effects:renderMode.of(true)});
+      let settled;
+      for (let i=0;i<20;i++) {
+        if (!previewNewline(view,soft)) insertNewlineAndIndent(view);
+        if (i===4) settled=view.state.doc.toString();
+        if (i>4) assert.equal(view.state.doc.toString(),settled,'Repeated empty breaks must settle at every caret position');
+      }
+      view.dispatch({...view.state.replaceSelection('X'),userEvent:'input'});
+      assert.ok(view.state.doc.lines<=doc.split('\n').length+4,'First input cannot commit accumulated blank rows');
+    }
+  }
+}
+// Deferred quote/list rows keep the context of paste and formatting and
+// commit their delimiters/numbering with the first input in a single undo.
+{
+  const {livePreview,renderMode,previewNewline,previewBackspace,quotedPaste,quoteEditing} = await import('./src/live-preview.js');
+  const {formatMarkdown} = await import('./src/markdown-shortcuts.js');
+  const {FormulaFormatter} = await import('./src/formula-formatter.js');
+  const {history,undo,redo} = await import('@codemirror/commands');
+  function editor(source) {
+    const formatter = new FormulaFormatter(); formatter.mode='tex';
+    const view = {state:EditorState.create({doc:source,selection:{anchor:source.length},
+      extensions:[sourceMarkdown(),livePreview,quoteEditing,formatter.extension,history()]}),
+      dispatch:tr=>{view.state=(tr.state ? tr : view.state.update(tr)).state;}};
+    view.dispatch({effects:renderMode.of(true)});
+    return view;
+  }
+  for (const [source,soft,prefix] of [
+    ['> Text',false,'> '],['> > Text',true,'> > '],['> - Text',true,'>   '],
+    ['- Text',true,'  '],['10. Text',false,'11. ']
+  ]) {
+    const view=editor(source);
+    previewNewline(view,soft);
+    assert.equal(view.state.doc.toString(),source);
+    formatMarkdown(view,'bold');
+    view.dispatch({...view.state.replaceSelection('Next'),userEvent:'input'});
+    assert.equal(view.state.doc.toString(),source+'\n'+prefix+'**Next**');
+  }
+  for (const source of ['> Text','> > Text','> - Text','- Text']) {
+    const view=editor(source);
+    previewNewline(view,true);
+    const prefix=source==='- Text' ? '  ' : source==='> - Text' ? '>   ' : source==='> > Text' ? '> > ' : '> ';
+    formatMarkdown(view,'math');
+    view.dispatch({...view.state.replaceSelection('x=1'),userEvent:'input'});
+    assert.equal(view.state.doc.toString(),source+'\n'+prefix+'\\[\n'+prefix+'x=1\n'+prefix+'\\]');
+  }
+  const pasted=editor('> Text');
+  previewNewline(pasted);
+  pasted.dispatch({...pasted.state.replaceSelection(quotedPaste('$$\nx=1\n$$',pasted.state)),userEvent:'input.paste'});
+  assert.equal(pasted.state.doc.toString(),'> Text\n> \\[\n> x=1\n> \\]');
+  undo(pasted); assert.equal(pasted.state.doc.toString(),'> Text');
+  redo(pasted); assert.equal(pasted.state.doc.toString(),'> Text\n> \\[\n> x=1\n> \\]');
+  const cancelled=editor('> > Text');
+  previewNewline(cancelled);
+  assert.ok(previewBackspace(cancelled));
+  assert.equal(cancelled.state.field(livePreview).paragraph,null);
+  assert.equal(cancelled.state.selection.main.head,cancelled.state.doc.length);
+  assert.equal(cancelled.state.doc.toString(),'> > Text');
 }
 {
   const {savePresentation,saveIconPaths} = await import('./src/studio-ui.js');
@@ -455,11 +856,279 @@ for(const [language,code] of fences) {
   assert.deepEqual(savePresentation(true,true),{state:'saving',label:'保存中',icon:'saving'});
   for (const icon of ['save','saved','saving']) assert.ok(saveIconPaths[icon]);
 }
+// A new paragraph after a quote has its own paste and soft-break context.
+{
+  const {continueAtDocumentEnd,livePreview,renderMode,previewNewline,quotedPaste} = await import('./src/live-preview.js');
+  const doc = '> 原段落';
+  const view = {state:EditorState.create({doc, extensions:[sourceMarkdown(),livePreview]}),
+    dispatch:tr => { view.state = (tr.state ? tr : view.state.update(tr)).state; }, focus() {}};
+  view.dispatch({effects:renderMode.of(true)});
+  continueAtDocumentEnd(view);
+  const pasted = quotedPaste('第一行\n第二行', view.state);
+  assert.equal(pasted, '第一行\n第二行');
+  assert.equal(view.state.update(view.state.replaceSelection(pasted)).newDoc.toString(), doc + '\n\n' + pasted);
+  previewNewline(view, true);
+  view.dispatch(view.state.replaceSelection('正文'));
+  assert.equal(view.state.doc.toString(), doc + '\n\n正文');
+}
+// Backspace deletes one visible boundary and restores the source and caret on undo.
+{
+  const {previewBackspace,previewNewline,livePreview,renderMode} = await import('./src/live-preview.js');
+  const {activeParagraph} = await import('./src/preview-state.js');
+  const {history,undo,redo,isolateHistory} = await import('@codemirror/commands');
+  const editor = (marked, render = true) => {
+    const state = EditorState.create({doc:marked.replace('§',''), selection:{anchor:marked.indexOf('§')},
+      extensions:[sourceMarkdown(),livePreview,history()]});
+    const view = {state, dispatch:spec => {view.state = (spec.state ? spec : view.state.update(spec)).state;}};
+    view.dispatch({effects:renderMode.of(render)});
+    return view;
+  };
+  const markedDoc = view => view.state.sliceDoc(0,view.state.selection.main.head) + '§' + view.state.sliceDoc(view.state.selection.main.head);
+  for (const soft of [false, true]) {
+    const gap = editor('> A\n§\n> B');
+    for (let i = 0; i < 3; i++) assert.ok(previewNewline(gap,soft));
+    assert.equal(gap.state.doc.toString(),'> A\n\n> B');
+    assert.ok(activeParagraph(gap.state));
+    assert.ok(previewBackspace(gap));
+    assert.equal(markedDoc(gap),'> A\n§\n> B');
+  }
+  for (const input of ['正文','甲\n乙',' ']) {
+    const gap = editor('> A\n§\n> B');
+    gap.dispatch(gap.state.replaceSelection(input));
+    const before = input.trim() ? '> A\n\n' : '> A\n';
+    const after = input.trim() ? '\n\n> B' : '\n> B';
+    assert.equal(markedDoc(gap),before + input + '§' + after);
+    undo(gap); assert.equal(markedDoc(gap),'> A\n§\n> B');
+  }
+  for (const original of ['> A\n§\n> B', '> A\n\n §\n\n> B']) {
+    const gap = editor(original);
+    gap.dispatch(gap.state.update(gap.state.replaceSelection('字'),{userEvent:'input.type'}));
+    const withText = markedDoc(gap), head = gap.state.selection.main.head;
+    gap.dispatch({changes:{from:head - 1,to:head},userEvent:'delete.backward',annotations:isolateHistory.of('before')});
+    const deleted = markedDoc(gap);
+    assert.ok(undo(gap)); assert.equal(markedDoc(gap),withText);
+    assert.ok(redo(gap)); assert.equal(markedDoc(gap),deleted);
+  }
+  const exit = editor('> A\n> §\n\n> B');
+  previewNewline(exit);
+  assert.equal(markedDoc(exit),'> A\n§\n\n> B');
+  exit.dispatch(exit.state.replaceSelection('正文'));
+  assert.equal(markedDoc(exit),'> A\n\n正文§\n\n> B');
+  const prose = editor('> A\n\n甲§\n> B');
+  previewNewline(prose);
+  prose.dispatch(prose.state.replaceSelection('乙'));
+  assert.equal(markedDoc(prose),'> A\n\n甲\n\n乙§\n\n> B');
+  prose.dispatch({selection:{anchor:prose.state.selection.main.head - 1}});
+  assert.ok(previewBackspace(prose));
+  assert.equal(markedDoc(prose),'> A\n\n甲§乙\n\n> B');
+  for (const after of ['\n> sds','\n\n> sds']) {
+    const body = '> kasjdf\n> aksdjfh\n\nkasdjfh1';
+    for (const soft of [false,true]) {
+      const initial = body + '§' + after;
+      const view = editor(initial);
+      const gap = soft ? '\n' : '\n\n';
+      assert.ok(previewNewline(view,soft));
+      assert.equal(markedDoc(view),initial);
+      assert.ok(activeParagraph(view.state));
+      assert.ok(previewBackspace(view));
+      assert.equal(markedDoc(view),initial);
+      previewNewline(view,soft);
+      view.dispatch(view.state.update(view.state.replaceSelection('df'),{annotations:isolateHistory.of('before')}));
+      assert.equal(markedDoc(view),body + gap + 'df§\n\n> sds');
+      assert.equal(markdown.parse(view.state.doc.toString(),{}).filter(t=>t.type==='paragraph_open' && t.level===0).length,soft ? 1 : 2);
+      undo(view);
+      assert.equal(view.state.doc.toString(),body + after);
+      view.dispatch({selection:{anchor:body.length}});
+      redo(view);
+      assert.equal(view.state.doc.toString(),body + gap + 'df\n\n> sds');
+    }
+  }
+  for (const [initial, expected] of [
+    ['> A\n\n> §B','> A\n\n§B'], ['> A\n   §\n> B','> A\n> §B'],
+    ['> A\n\n§正文\n> B','> A§正文\n\n> B'],
+    ['>§\n>text','§\n>text'], ['> §\n> \n> text','§\n> \n> text'],
+    ['> > §\n> > nested','> §\n> > nested'], ['> 甲\n> §乙','> 甲§乙'],
+    ['> 甲\n> §','> 甲\n§'], ['> 甲\n> §\n> 乙','> 甲\n§\n> 乙'],
+    ['甲\n\n§乙','甲§乙'], ['### §标题 ###','§标题'], ['## §','§']
+  ]) {
+    const view = editor(initial);
+    assert.equal(previewBackspace(view),true,initial);
+    assert.equal(markedDoc(view),expected);
+    undo(view); assert.equal(markedDoc(view),initial);
+    redo(view); assert.equal(markedDoc(view),expected);
+  }
+  for (const prefix of ['', '> aksdfjh\n\n']) {
+    const steps = ['> §\n> asd', '§\n> asd', '> §asd'].map(part => prefix + part);
+    const view = editor(steps[0]);
+    for (const step of steps.slice(1)) {
+      assert.equal(previewBackspace(view),true);
+      assert.equal(markedDoc(view),step);
+    }
+    for (const step of [steps[1], steps[0]]) {
+      assert.ok(undo(view));
+      assert.equal(markedDoc(view),step);
+    }
+    for (const step of steps.slice(1)) {
+      assert.ok(redo(view));
+      assert.equal(markedDoc(view),step);
+    }
+  }
+  for (const source of ['abc§','> 正文§','```\n> §code\n```',
+    '$$\nx=1\n$$\n\n§后文','> $$\n> x=1\n> $$\n> §后文','甲\n\n\n§乙']) {
+    const view = editor(source);
+    assert.equal(previewBackspace(view),false,source);
+    assert.equal(markedDoc(view),source);
+  }
+  const draft = editor('§正文');
+  previewNewline(draft); assert.ok(draft.state.field(livePreview).paragraph);
+  previewBackspace(draft); assert.equal(markedDoc(draft),'§正文');
+  assert.equal(draft.state.field(livePreview).paragraph,null);
+  const selection = editor('> §文字');
+  selection.dispatch({selection:{anchor:2, head:4}});
+  assert.equal(previewBackspace(selection),false);
+  const raw = editor('> §\n> sdf',false);
+  assert.equal(previewBackspace(raw),false);
+}
+// Quote gaps have the same physical rows before and after the render worker,
+// while typing, and while a pointer selection freezes the rendered widgets.
+{
+  const {livePreview,renderMode,renderedBlocks,editingBlock,previewPointer} = await import('./src/preview-state.js');
+  const doc = '> A\n\n\n> B';
+  let state = EditorState.create({doc,extensions:[sourceMarkdown(),livePreview]});
+  const update = spec => { state = state.update(spec).state; };
+  const rows = () => {
+    const numbers = [];
+    for (const d = state.field(livePreview).decorations.iter(); d.value; d.next()) {
+      if (d.value.spec.class === 'studio-preview-empty') numbers.push(state.doc.lineAt(d.from).number);
+    }
+    return numbers;
+  };
+  for (const change of [
+    {effects:renderMode.of(true)},
+    {effects:renderedBlocks.of(new DocumentAnalysis().analyze(doc).blocks)},
+    {selection:{anchor:4},effects:editingBlock.of(true)},
+    {effects:previewPointer.of({active:true})},
+    {selection:{anchor:doc.length},effects:previewPointer.of({active:false,edit:true})},
+    {effects:editingBlock.of(false)}
+  ]) {
+    update(change);
+    assert.deepEqual(rows(),[2,3]);
+  }
+  update({changes:{from:4,insert:'\nX\n'}});
+  assert.deepEqual(rows(),[5]);
+  update({effects:renderedBlocks.of(new DocumentAnalysis().analyze(state.doc.toString()).blocks)});
+  assert.deepEqual(rows(),[5]);
+}
+// The editable row gets its final paragraph spacing before the worker replies.
+{
+  const {previewNewline,livePreview,renderMode,editingBlock,renderedBlocks} = await import('./src/live-preview.js');
+  for (const soft of [false,true]) {
+    const doc = '> A\n\n> B', parser = new DocumentAnalysis();
+    const view = {state:EditorState.create({doc,selection:{anchor:4},extensions:[sourceMarkdown(),livePreview]}),
+      dispatch:t=>{view.state=(t.state ? t : view.state.update(t)).state;}};
+    view.dispatch({effects:[renderMode.of(true),editingBlock.of(true),renderedBlocks.of(parser.analyze(doc).blocks)]});
+    view.dispatch(view.state.replaceSelection('j'));
+    previewNewline(view,soft);
+    for (const text of ['', 'd']) {
+      if (text) view.dispatch(view.state.replaceSelection(text));
+      const row = view.state.doc.line(3);
+      const classes = [];
+      view.state.field(livePreview).decorations.between(row.from,row.from,(_a,_b,d)=>classes.push(d.spec.class));
+      assert.equal(classes.includes('studio-preview-paragraph'),!soft,'Paragraph spacing must be correct before the first analysis of the typed text');
+    }
+  }
+  for (const soft of [false,true]) for (const caret of [2,5]) {
+    const doc = 'Alpha\n\nOmega';
+    const parser = new DocumentAnalysis();
+    const view = {state:EditorState.create({doc,selection:{anchor:caret},extensions:[sourceMarkdown(),livePreview]}),
+      dispatch:tr => { view.state = (tr.state ? tr : view.state.update(tr)).state; }};
+    const refresh = () => view.dispatch({effects:renderedBlocks.of(parser.analyze(view.state.doc.toString()).blocks)});
+    const margins = () => {
+      const lines = [];
+      view.state.field(livePreview).decorations.between(0,view.state.doc.length,(from,to,d) => {
+        if (d.spec.class === 'studio-preview-paragraph') lines.push(from);
+      });
+      return lines;
+    };
+    view.dispatch({effects:[renderMode.of(true),editingBlock.of(true)]});
+    refresh();
+    previewNewline(view, soft);
+    const line = view.state.doc.lineAt(view.state.selection.main.head).from;
+    const provisional = view.state.field(livePreview).paragraph;
+    if (!provisional) {
+      assert.ok(margins().includes(line), 'Reserve the paragraph margin immediately on Enter');
+      assert.equal(margins().includes(0), !soft, 'A soft break has no paragraph gap between its two rows');
+    }
+    refresh();
+    if (!provisional) assert.ok(margins().includes(line));
+    view.dispatch(view.state.replaceSelection('X'));
+    const typedLine = view.state.doc.lineAt(view.state.selection.main.head).from;
+    assert.ok(margins().includes(typedLine), 'Typing the first character keeps the row height');
+    refresh();
+    assert.ok(margins().includes(typedLine));
+    if (soft) assert.ok(!margins().includes(0));
+  }
+}
 // Quote containers survive multi-line paste, list formatting, and math Enter.
+{
+  const rows = source => [...new DocumentAnalysis().analyze(source).blocks.map(b => b.html).join('')
+    .matchAll(/data-quote-row="(\d+)"/g)].map(match => Number(match[1]));
+  assert.deepEqual(rows('前文\n\n>\n> \n> 内容\n>'), [0,1,3]);
+  assert.deepEqual(rows('> A\n> \n> \n> B'), [1,2]);
+  assert.deepEqual(rows('> >\n> > 内层\n>\n> 外层'), [0,2]);
+  assert.deepEqual(rows('> ~~~\n>\n> ~~~'), []);
+  assert.deepEqual(rows('段落\n\n\n段落'), []);
+}
+{
+  const {editableQuotes,livePreview,renderMode,renderedBlocks,editingBlock} = await import('./src/preview-state.js');
+  const {quoteLineInfo,quoteRowLayout} = await import('./src/preview-state.js');
+  const {syntaxTree} = await import('@codemirror/language');
+  for (const [source,expected] of [
+    ['> Outer\n> > Inner\n> > Last',[[1,0,0],[1,0,1],[0,2,0]]],
+    ['> > > Inner\n> > > Last',[[3,0,0],[0,3,0]]],
+    ['> Outer\n> > Inner\n>\n> Again',[[1,0,0],[1,1,1],[0,0,1],[0,1,0]]],
+    ['> Outer\n> \n> > Inner\n> > \n> Again',[[1,0,0],[0,0,0],[1,0,1],[0,1,0],[0,1,1]]]
+  ]) {
+    const nested = EditorState.create({doc:source,extensions:[sourceMarkdown()]});
+    const tree = syntaxTree(nested), result = [];
+    let previous;
+    for(let n=1;n<=nested.doc.lines;n++) {
+      const line=nested.doc.line(n), quote=quoteLineInfo(tree,line);
+      const geometry=quoteRowLayout(line,quote,previous);
+      result.push([geometry.opened,geometry.closed,geometry.gap]);
+      previous=quote;
+    }
+    assert.deepEqual(result,expected);
+  }
+  const doc = ['>aksdfjh','> ','> > nested','> > ','','```','> literal','```','','> ```','> > literal','> ```'].join('\n');
+  let state = EditorState.create({doc,extensions:[sourceMarkdown(),livePreview]});
+  const quotes = () => editableQuotes({state, visibleRanges:[{from:0,to:doc.length}]});
+  assert.equal(quotes().marks.size,0);
+  state = state.update({effects:[renderMode.of(true),editingBlock.of(true)]}).state;
+  const markers = [];
+  for (let entry = quotes().marks.iter(); entry.value; entry.next()) {
+    markers.push([state.doc.lineAt(entry.from).number, state.sliceDoc(entry.from,entry.to)]);
+  }
+  assert.deepEqual(markers,[[1,'>'],[2,'> '],[3,'> '],[3,'> '],[4,'> '],[4,'> '],[10,'> '],[11,'> '],[12,'> ']]);
+  const depths = [];
+  for (let entry = quotes().lines.iter(); entry.value; entry.next()) {
+    const style = entry.value.spec.attributes?.style;
+    if (style) depths.push(style);
+  }
+  assert.deepEqual(depths.map(s=>s.match(/--studio-quote-depth:(\d+)/)[1]),['1','1','2','2','1','1','1']);
+  state = state.update({effects:[renderedBlocks.of(new DocumentAnalysis().analyze(doc).blocks),editingBlock.of(false)]}).state;
+  assert.equal(quotes().lines.size,0, 'Collapsed widgets already render their own blockquotes');
+}
 {
   const {quotedPaste,previewNewline,livePreview,renderMode} = await import('./src/live-preview.js');
   const {formatMarkdown} = await import('./src/markdown-shortcuts.js');
   const create = (doc,position=doc.length) => EditorState.create({doc,selection:{anchor:position},extensions:[sourceMarkdown(),livePreview]});
+  for (const [initial, expected] of [['>abc\n>', '>abc\n\n'], ['> > abc\n> > ', '> > abc\n>\n> ']]) {
+    const view = {state:create(initial),dispatch(tr) {this.state=(tr.state ? tr : this.state.update(tr)).state;}};
+    view.dispatch({effects:renderMode.of(true)});
+    assert.equal(previewNewline(view),true);
+    assert.equal(view.state.doc.toString(),expected);
+  }
   const math = '$$\n\\begin{aligned}\nx&=1\\\\\n\ny&=2\n\\end{aligned}\n$$';
   const quoted = '> '+quotedPaste(math,create('> '));
   assert.equal(quoted,math.split('\n').map(line=>'> '+line).join('\n'));
@@ -472,8 +1141,10 @@ for(const [language,code] of fences) {
   assert.equal(quotedPaste('a\nb',create('> > ')),'a\n> > b');
   assert.equal(quotedPaste('$$\nx=1\n$$',create('> - ')),'$$\n>   x=1\n>   $$');
   assert.equal(quotedPaste('$$\nx=1\n$$',create('> 说明')),'\n> \n> $$\n> x=1\n> $$');
-  assert.equal(quotedPaste('a\nb',create('> ```\n> code')),'a\nb');
   assert.equal(quotedPaste('a\nb',create('正文')),'a\nb');
+  assert.equal(quotedPaste('a\n> b',create('> ~~~\n> code')),'a\n> > b');
+  assert.equal(quotedPaste('a\nb',create('> ~~~\n> > literal')),'a\n> b');
+  assert.equal(quotedPaste('a\nb',create('~~~\n> literal')),'a\nb');
   for (const enabled of [false,true]) {
     const view={state:create('> 第一行\n> 第二行'),dispatch:tr=>{view.state=(tr.state?tr:view.state.update(tr)).state;}};
     view.dispatch({selection:{anchor:2,head:view.state.doc.length},effects:renderMode.of(enabled)});
@@ -496,14 +1167,63 @@ for(const [language,code] of fences) {
       assert.ok(rendered.startsWith('<blockquote>'));
     }
     view.state=create('> - 引用内文本');view.dispatch({effects:renderMode.of(enabled)});
-    assert.equal(previewNewline(view,true),true);assert.equal(view.state.doc.toString(),'> - 引用内文本\n>   ');
+    assert.equal(previewNewline(view,true),true);
+    assert.equal(view.state.doc.toString(),enabled ? '> - 引用内文本' : '> - 引用内文本\n>   ');
+    view.dispatch(view.state.replaceSelection('续行'));
+    assert.equal(view.state.doc.toString(),'> - 引用内文本\n>   续行');
     if (enabled) {
-      for (const [text,expected] of [['> - 一','> - 一\n> - '],['> 1. 一','> 1. 一\n> 2. '],['> $$\n> x\n\n外部','> $$\n> x\n\n外部\n\n']]) {
+      for (const text of ['> - 一','> 1. 一','> $$\n> x\n\n外部']) {
         view.state=create(text);view.dispatch({effects:renderMode.of(true)});previewNewline(view);
-        assert.equal(view.state.doc.toString(),expected);
+        assert.equal(view.state.doc.toString(),text);
       }
     }
   }
+}
+// Typing a separate paragraph at either edge must not unfold the formula
+// while waiting for the next render-worker response.
+{
+  const {livePreview,renderMode,renderedBlocks,previewNewline} = await import('./src/live-preview.js');
+  for (const source of ['$$\nx=1\n$$','\\[\nx=1\n\\]','```js\nlet x=1;\n```']) for (const before of [false,true]) {
+    const view = {state:EditorState.create({doc:source,selection:{anchor:before ? 0 : source.length},
+      extensions:[sourceMarkdown(),livePreview]}),
+      dispatch:tr=>{view.state=(tr.state ? tr : view.state.update(tr)).state;}};
+    view.dispatch({effects:[renderMode.of(true),renderedBlocks.of(new DocumentAnalysis().analyze(source).blocks)]});
+    previewNewline(view);
+    view.dispatch(view.state.replaceSelection('X'));
+    const block=view.state.field(livePreview).blocks[0];
+    assert.equal(Boolean(block.dirty),false);
+    assert.equal(view.state.sliceDoc(block.from,block.to),source);
+    assert.equal(view.state.doc.toString(),before ? 'X\n\n'+source : source+'\n\nX');
+  }
+}
+// The source line at the viewport edge can disappear when a multi-line formula folds.
+{
+  const {EditorView} = await import('@codemirror/view');
+  const {livePreview,renderMode,renderedBlocks,previewScrollSnapshot} = await import('./src/live-preview.js');
+  const doc = 'Intro\n\n$$\na=b\n+c\n$$\n\nOutro';
+  const blocks = new DocumentAnalysis().analyze(doc).blocks;
+  const formula = blocks[1];
+  const state = EditorState.create({doc,extensions:[livePreview]});
+  let height = 80;
+  const view = {
+    state:state.update({effects:[renderMode.of(true), renderedBlocks.of(blocks)]}).state,
+    scaleY:1.25,
+    scrollDOM:{scrollTop:240, getBoundingClientRect:() => ({top:100})},
+    get documentTop() { return 100 - this.scrollDOM.scrollTop * this.scaleY; },
+    lineBlockAtHeight:() => ({from:height === 80 ? formula.from : formula.from + 5}),
+    lineBlockAt:() => ({top:280,bottom:280 + height}),
+    scrollSnapshot:() => 'native'
+  };
+  for (let i = 0; i < 10; i++) {
+    for (const nextHeight of [160,80]) {
+      const target = previewScrollSnapshot(view).value;
+      height = nextHeight;
+      assert.ok(view.state.facet(EditorView.scrollHandler).some(handler => handler(view,target.range,target)));
+      assert.equal(view.scrollDOM.scrollTop,(280 + height / 4) / view.scaleY);
+    }
+  }
+  view.state = view.state.update({effects:renderMode.of(false)}).state;
+  assert.equal(previewScrollSnapshot(view),'native');
 }
 // Mouse selection must not open or close any block, including its endpoints.
 {
@@ -516,6 +1236,11 @@ for(const [language,code] of fences) {
   state=state.update({effects:[previewPointer.of({active:true}),editingBlock.of(true)]}).state;
   state=state.update({selection:{anchor:5,head:text.length-3}}).state;
   assert.equal(state.field(livePreview).decorations.size,widgets,'Dragging keeps every rendered block, including endpoints');
+  const refreshed = blocks.map(block => ({...block}));
+  const frozen = state.field(livePreview).decorations;
+  state = state.update({effects:renderedBlocks.of(refreshed)}).state;
+  assert.equal(state.field(livePreview).blocks, blocks, 'Async analysis cannot replace blocks under a drag');
+  assert.equal(state.field(livePreview).decorations, frozen);
   assert.deepEqual(state.field(livePreview).pointerBlocks,[],'Dragging must not expose new source blocks');
   state=state.update({effects:previewPointer.of({active:false})}).state;
   assert.equal(state.field(livePreview).decorations.size,widgets,'Release preserves the preview selection');
@@ -524,7 +1249,8 @@ for(const [language,code] of fences) {
   assert.equal(state.field(livePreview).decorations.size,widgets,'A new press still does not expand anything');
   state=state.update({effects:previewPointer.of({active:false,edit:true,layout:{from:blocks[2].from,to:blocks[2].to,heading:true,style:'min-height:64px'}})}).state;
   assert.equal(state.field(livePreview).pointerFrozen,false,'Only a confirmed click enters editing');
-  assert.ok(state.field(livePreview).layouts.some(layout=>layout.from===blocks[2].from));
+  assert.equal(state.field(livePreview).blocks, refreshed, 'Apply the latest analysis when editing resumes');
+  assert.equal(state.field(livePreview).layout.from,blocks[2].from);
   const clicked=state.field(livePreview).decorations.size;
   state=state.update({effects:previewPointer.of({active:true})}).state;
   state=state.update({selection:{anchor:blocks[2].from+3,head:blocks[7].to}}).state;
@@ -533,7 +1259,7 @@ for(const [language,code] of fences) {
   assert.equal(state.field(livePreview).decorations.size,clicked);
   state=state.update({changes:{from:0,insert:'x'}}).state;
   assert.equal(state.field(livePreview).pointerFrozen,false,'Typing/formatting releases the selection layout lock');
-  assert.equal(state.field(livePreview).layouts[0].to,blocks[2].to+1);
+  assert.equal(state.field(livePreview).layout.to,blocks[2].to+1);
   state=state.update({effects:renderMode.of(false)}).state;
   assert.equal(state.field(livePreview).decorations.size,0);
   assert.equal(createRenderedTextMap('## Hello **world**, world',['Hello ','world',', world']).sourceOffset(2,7),25);
@@ -602,12 +1328,14 @@ for(const [language,code] of fences) {
   let state=EditorState.create({doc:text,extensions:[livePreview]});
   state=state.update({effects:[renderedBlocks.of(blocks),renderMode.of(true),previewPointer.of({active:true}),editingBlock.of(true)]}).state;
   const decorations=state.field(livePreview).decorations;
+  assert.equal(decorations.size,2000);
   for(let i=1;i<200;i++) {
     state=state.update({selection:{anchor:3,head:blocks[i].from+4}}).state;
     assert.equal(state.field(livePreview).decorations,decorations);
   }
   state=state.update({effects:previewPointer.of({active:false})}).state;
   assert.equal(state.field(livePreview).pointerFrozen,true);
+  assert.equal(state.field(livePreview).decorations,decorations);
   state=state.update({effects:renderMode.of(false)}).state;
   assert.equal(state.field(livePreview).pointerFrozen,false);
   assert.equal(state.field(livePreview).decorations.size,0);
