@@ -1,7 +1,7 @@
 ---
 title: dl
 date: 2026-11-12 12:01:00
-updated: 2026-11-29 02:31:24
+updated: 2026-11-30 00:56:29
 comments: true
 ---
 ## 4. Optimisation and regularisation
@@ -248,3 +248,6 @@ $$
 $$
 
 最后依然使用训练好的 $\gamma$ 和 $\beta$
+
+## CNN
+
