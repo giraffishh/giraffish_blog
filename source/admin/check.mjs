@@ -253,10 +253,10 @@ for(const [language,code] of fences) {
 // Vertical navigation skips hidden paragraph separators without changing the
 // document, while preserving meaningful blank lines inside editable blocks.
 {
-  const {livePreview,renderedBlocks,renderMode,editingBlock,moveRenderedLine,movePreviewChar,movePreviewBoundary,previewNewline}=await import('./src/live-preview.js');
+  const {livePreview,renderedBlocks,renderMode,editingBlock,moveRenderedLine,movePreviewChar,movePreviewBoundary,previewNewline,previewBackspace}=await import('./src/live-preview.js');
   const {Direction} = await import('@codemirror/view');
   const {EditorSelection}=await import('@codemirror/state');
-  const {history,undo} = await import('@codemirror/commands');
+  const {history,undo,cursorCharLeft,cursorCharRight,selectCharLeft,deleteCharBackward} = await import('@codemirror/commands');
   const doc='## Heading\n\nBody\n\n## Next\n\n$$\nx=1\n$$\n\nEnd';
   const create=(position, document=doc)=>{
     const blocks=new DocumentAnalysis().analyze(document).blocks;
@@ -363,6 +363,45 @@ for(const [language,code] of fences) {
   assert.equal(q.state.selection.main.head,empty);
   assert.equal(q.state.doc.toString(),quoted);
   const virtual = create(0, 'Alpha');
+  for (let level = 1; level <= 6; level++) {
+    const source = '#'.repeat(level) + ' CNN\n\nBody';
+    const start = level + 1;
+    const heading = create(start,source);
+    for (let position = start - 1; position >= 0; position--) {
+      if (!movePreviewChar(heading,false)) cursorCharLeft(heading);
+      assert.equal(heading.state.selection.main.head,position,
+        'Left must reach every heading marker and separator position');
+    }
+    for (let position = 1; position <= start; position++) {
+      if (!movePreviewChar(heading,true)) cursorCharRight(heading);
+      assert.equal(heading.state.selection.main.head,position);
+    }
+    assert.equal(heading.state.selection.main.assoc,1,
+      'Returning from the markers measures the caret from the visible title');
+    if (!movePreviewChar(heading,false)) cursorCharLeft(heading);
+    if (!previewBackspace(heading)) deleteCharBackward(heading);
+    assert.equal(heading.state.doc.toString(),source.slice(1),'The reached # is editable');
+    undo(heading);
+    assert.equal(heading.state.doc.toString(),source);
+    heading.dispatch({selection:{anchor:start}});
+    for (let i = 0; i < start; i++) {
+      if (!movePreviewChar(heading,false,true)) selectCharLeft(heading);
+    }
+    assert.equal(heading.state.sliceDoc(heading.state.selection.main.from,heading.state.selection.main.to),'#'.repeat(level)+' ',
+      'Shift+Left can select the heading syntax without changing it');
+    heading.dispatch({selection:{anchor:source.indexOf('Body')}});
+    heading.posAndSideAtCoords = () => ({pos:start,assoc:-1});
+    moveRenderedLine(heading,false);
+    assert.equal(heading.state.selection.main.head,start);
+    assert.equal(heading.state.selection.main.assoc,1,
+      'Up into a title must not attach the caret to the hidden separator');
+    assert.equal(heading.state.doc.toString(),source);
+  }
+  const closingHeading = create(6,'## CNN ##');
+  for (let position = 7; position <= 9; position++) {
+    if (!movePreviewChar(closingHeading,true)) cursorCharRight(closingHeading);
+    assert.equal(closingHeading.state.selection.main.head,position,'Closing heading markers remain editable too');
+  }
   for (const source of ['> Quote','> > Quote','> > > Quote','## Heading']) for (const extend of [false,true]) {
     const view=create(source.length,source);
     assert.ok(movePreviewBoundary(view,false,extend));

@@ -56,19 +56,36 @@ function moveThroughParagraph(view, forward, extend) {
   return activateParagraph(view);
 }
 
-function visibleLineBounds(state, line) {
+// Horizontal movement includes editable heading markers; vertical movement
+// targets the title text. Quote prefixes remain hidden in either direction.
+function visibleLineBounds(state, line, includeHeadingSyntax = false) {
   if (/^ {0,3}>/.test(line.text)) {
     const quote = quoteLineInfo(syntaxTree(state), line);
     if (quote) return {from:quote.contentFrom, to:line.to};
   }
-  if (/^ {0,3}#/.test(line.text)) {
+  if (!includeHeadingSyntax && /^ {0,3}#/.test(line.text)) {
     const heading = parsedHeading(syntaxTree(state), line);
     if (heading) return {from:heading.contentFrom, to:heading.contentTo};
   }
   return line;
 }
 
-// Home/End must use the same visible bounds as the arrow keys. In a nested
+// At folded syntax boundaries, measure the caret against the visible text.
+// The zero-width heading separator still has a measurable text-node width,
+// so choosing its trailing edge can put the caret inside the first letter.
+function visibleCaretSide(state, position, side) {
+  const line = state.doc.lineAt(position);
+  const bounds = visibleLineBounds(state,line);
+  if (position === bounds.from && bounds.from > line.from) return 1;
+  if (position === bounds.to && bounds.to < line.to) return -1;
+  if (position < bounds.from) {
+    const heading = parsedHeading(syntaxTree(state),line);
+    if (heading && position === heading.markerEnd) return -1;
+  }
+  return side;
+}
+
+// Home/End share the text bounds used by vertical navigation. In a nested
 // quote the native command can otherwise stop between two hidden > markers.
 export function movePreviewBoundary(view, end, extend = false) {
   const {state} = view;
@@ -80,7 +97,8 @@ export function movePreviewBoundary(view, end, extend = false) {
     const bounds = visibleLineBounds(state,state.doc.lineAt(range.head));
     const head = Math.max(bounds.from,Math.min(bounds.to,native.head));
     if (head !== native.head) handled = true;
-    return extend ? EditorSelection.range(range.anchor,head) : EditorSelection.cursor(head);
+    const assoc = visibleCaretSide(state,head,0);
+    return extend ? EditorSelection.range(range.anchor,head,undefined,undefined,assoc) : EditorSelection.cursor(head,assoc);
   });
   if (!handled) return false;
   view.dispatch({selection:EditorSelection.create(ranges,state.selection.mainIndex),
@@ -94,7 +112,7 @@ export function movePreviewChar(view, right, extend = false) {
   const state = view.state, preview = state.field(livePreview, false);
   if (!preview?.enabled || view.composing) return false;
   const main = state.selection.main, mainLine = state.doc.lineAt(main.head);
-  const mainBounds = visibleLineBounds(state,mainLine);
+  const mainBounds = visibleLineBounds(state,mainLine,true);
   const forwardMain = right === (view.textDirectionAt(main.head) === Direction.LTR);
   if ((activeParagraph(state)?.side || main.head === (forwardMain ? mainBounds.to : mainBounds.from)) &&
       moveThroughParagraph(view,forwardMain,extend)) return true;
@@ -103,11 +121,16 @@ export function movePreviewChar(view, right, extend = false) {
     const forward = right === (view.textDirectionAt(range.head) === Direction.LTR);
     if (!extend && !range.empty) return EditorSelection.cursor(forward ? range.to : range.from);
     const line = state.doc.lineAt(range.head);
-    const bounds = visibleLineBounds(state, line);
+    // Heading markers are displayed in the gutter and remain editable.
+    // Only visual caret affinity is corrected; no source positions are skipped.
+    const bounds = visibleLineBounds(state,line,true);
     const next = view.moveByChar(range, forward);
     const virtual = activeParagraph(state)?.side;
     if (!virtual && next.head >= bounds.from && next.head <= bounds.to) {
-      return extend ? EditorSelection.range(range.anchor, next.head, undefined, next.bidiLevel, next.assoc) : next;
+      const assoc = visibleCaretSide(state,next.head,next.assoc);
+      if (assoc !== next.assoc) handled = true;
+      return extend ? EditorSelection.range(range.anchor,next.head,undefined,next.bidiLevel,assoc)
+        : EditorSelection.cursor(next.head,assoc,next.bidiLevel,next.goalColumn);
     }
     handled = true;
     let head;
@@ -117,10 +140,11 @@ export function movePreviewChar(view, right, extend = false) {
       head = forward ? bounds.from : bounds.to;
     } else {
       const adjacent = adjacentPreviewLine(state,line.number,forward);
-      const target = adjacent && visibleLineBounds(state, adjacent);
+      const target = adjacent && visibleLineBounds(state,adjacent,true);
       head = target ? (forward ? target.from : target.to) : (forward ? bounds.to : bounds.from);
     }
-    return extend ? EditorSelection.range(range.anchor, head) : EditorSelection.cursor(head, forward ? 1 : -1);
+    const assoc = visibleCaretSide(state,head,forward ? 1 : -1);
+    return extend ? EditorSelection.range(range.anchor,head,undefined,undefined,assoc) : EditorSelection.cursor(head,assoc);
   });
   if (!handled) return false;
   view.dispatch({selection:EditorSelection.create(ranges, state.selection.mainIndex),
@@ -203,6 +227,7 @@ export function moveRenderedLine(view, forward, extend = false) {
         head = Math.max(target.from, Math.min(target.to, hit?.pos ?? edge));
         if (head === hit?.pos) assoc = hit.assoc;
       }
+      assoc = visibleCaretSide(state,head,assoc);
       return extend
         ? EditorSelection.range(range.anchor, head, goal, bidiLevel, assoc)
         : EditorSelection.cursor(head, assoc, bidiLevel, goal);
