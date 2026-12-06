@@ -26,7 +26,7 @@
     "decap-cms-backend-git-gateway": "3.7.6",
     "decap-cms-backend-github": "3.9.2",
     "decap-cms-backend-gitlab": "3.7.2",
-    "decap-cms-core": "3.20.2",
+    "decap-cms-core": "3.22.0",
     "decap-cms-editor-component-image": "3.4.3",
     "decap-cms-lib-auth": "3.3.4",
     "decap-cms-lib-util": "3.9.2",
