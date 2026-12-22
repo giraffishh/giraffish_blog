@@ -26,7 +26,7 @@ export function lazyGateway(source) {
 }
 
 export async function studioAdapters(here,previews) {
-  for (const [name,version] of [['decap-cms-core','3.20.2'],['decap-cms-backend-git-gateway','3.7.6']]) {
+  for (const [name,version] of [['decap-cms-core','3.22.0'],['decap-cms-backend-git-gateway','3.7.6']]) {
     const pkg=JSON.parse(await readFile(path.join(here,'node_modules',name,'package.json'),'utf8'));
     if(pkg.version!==version) throw new Error(`Review the studio adapter before upgrading ${name}.`);
   }
