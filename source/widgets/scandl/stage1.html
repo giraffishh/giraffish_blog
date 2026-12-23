@@ -1508,13 +1508,13 @@
           </div>
           <div class="view-tools">
             <div class="layout-switch" role="group" aria-label="表格布局">
-              <button type="button" id="view-grouped" title="按实验分组，点击列名在组内排序">
+              <button type="button" id="view-grouped" title="恢复实验分组与默认顺序">
                 <svg viewBox="0 0 16 16" aria-hidden="true">
                   <rect x="1.5" y="2" width="13" height="4.5" rx="1.2"/>
                   <rect x="1.5" y="9.5" width="13" height="4.5" rx="1.2"/>
                 </svg>分组
               </button>
-              <button type="button" id="view-flat" title="合并为一个列表，点击列名在全表排序">
+              <button type="button" id="view-flat" title="合并为一个列表">
                 <svg viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M1.5 3h13m-13 5h13m-13 5h13"/>
                 </svg>列表
@@ -1794,8 +1794,12 @@
           return run.topic || "其他实验";
         }
 
+        // Sorting temporarily replaces the chosen layout with one ranked list.
+        function showingGroups() {
+          return state.grouped && state.sort === null;
+        }
+
         function sectionsFor(ids) {
-          if (!state.grouped) return new Map([["", ordered(ids)]]);
           const groups = new Map();
           const runs = models();
           for (const id of ids) {
@@ -1803,7 +1807,6 @@
             if (!groups.has(name)) groups.set(name, []);
             groups.get(name).push(id);
           }
-          for (const [name, members] of groups) groups.set(name, ordered(members));
           return groups;
         }
         for (const [corpus, report] of Object.entries(reports)) {
@@ -1900,9 +1903,8 @@
             b.append(arrow);
           }
           const preference = {low:"越小越好", high:"越大越好", zero:"越接近零越好"}[type];
-          const scope = state.grouped ? "各组" : "全表";
           const order = direction(i) === 1 ? "升序" : "降序";
-          const action = active ? "再次点击恢复默认顺序" : "点击将" + scope + "按" + order + "排列";
+          const action = active ? "再次点击恢复原布局和顺序" : "点击将可见模型按" + order + "跨组排序";
           const hint = rated ? preference + "，" + action : action;
           b.title = c[3].replace("{cap}", data.capMs.toLocaleString("en-US")) + "。" + hint;
           b.setAttribute("aria-label", text.textContent + "，" + hint);
@@ -2195,12 +2197,12 @@
             (!onlyMain || query || runs[id].main) &&
             (!query || runs[id].jobs.some(job => String(job).startsWith(query))),
           );
-          const sections = sectionsFor(visibleIds);
           const closed = query ? searchCollapsed : collapsed;
-          const comparisonIds = [];
-          for (const [name, ids] of sections) {
-            if (!closed.has(name)) comparisonIds.push(...ids.filter(id => !folded.has(id)));
-          }
+          const grouped = showingGroups();
+          const openIds = state.grouped && closed.size
+            ? visibleIds.filter(id => !closed.has(sectionName(id, runs[id])))
+            : visibleIds;
+          const comparisonIds = openIds.filter(id => !folded.has(id));
           const best = visibleMetrics(cols).map(([, , type], index) => {
             if (type === "none" || !comparisonIds.length) return null;
             const values = comparisonIds.map((id) => metricValue(runs[id].scores[index], type)).filter(Number.isFinite);
@@ -2213,19 +2215,20 @@
           $("bulk").classList.toggle("recover", hiddenCount > 0);
           $("bulk").onclick = () => {
             folded.clear();
-            if (state.grouped) {
-              for (const name of sections.keys()) {
-                if (hiddenCount) closed.delete(name);
-                else closed.add(name);
+            if (hiddenCount) {
+              if (state.grouped) {
+                for (const id of visibleIds) closed.delete(sectionName(id, runs[id]));
               }
-            } else if (!hiddenCount) {
+            } else if (grouped) {
+              for (const id of visibleIds) closed.add(sectionName(id, runs[id]));
+            } else {
               visibleIds.forEach(id => folded.add(id));
             }
             render();
             animate($("body"), [{ opacity: 0.5 }, { opacity: 1 }]);
           };
-          $("view-grouped").setAttribute("aria-pressed", String(state.grouped));
-          $("view-flat").setAttribute("aria-pressed", String(!state.grouped));
+          $("view-grouped").setAttribute("aria-pressed", String(grouped));
+          $("view-flat").setAttribute("aria-pressed", String(!grouped));
           $("table").setAttribute("aria-label", state.corpus + " " + split + " 模型结果");
           $("segment").classList.toggle("test", split === "test");
           document
@@ -2234,21 +2237,23 @@
           renderHead();
           const body = $("body");
           body.replaceChildren();
-          if (!visibleIds.length) {
+          if (!visibleIds.length || (!grouped && !openIds.length)) {
             const cell = body.insertRow().insertCell();
             cell.colSpan = 2 + visibleMetrics(cols).length;
             cell.className = "empty-result";
             const status = document.createElement("span");
             status.setAttribute("role", "status");
-            status.textContent = all.length
-              ? "无匹配任务"
-              : "暂无" + (split === "test" ? "测试" : "验证") + "结果";
+            if (visibleIds.length) status.textContent = "所有分组已折叠";
+            else if (all.length) status.textContent = "无匹配任务";
+            else status.textContent = "暂无" + (split === "test" ? "测试" : "验证") + "结果";
             cell.append(status);
-          } else {
-            for (const [name, ids] of sections) {
-              if (name) body.append(sectionHeading(name, ids, closed));
+          } else if (grouped) {
+            for (const [name, ids] of sectionsFor(visibleIds)) {
+              body.append(sectionHeading(name, ids, closed));
               if (!closed.has(name)) renderRows(body, ids, best);
             }
+          } else {
+            renderRows(body, ordered(openIds), best);
           }
           updateSortHighlight();
         }
@@ -2461,9 +2466,10 @@
           }
         });
         function setLayout(grouped) {
-          if (state.grouped === grouped) return;
+          if (showingGroups() === grouped) return;
+          if (grouped) state.sort = null;
+          if (state.grouped !== grouped) folded.clear();
           state.grouped = grouped;
-          folded.clear();
           render();
         }
         $("view-grouped").onclick = () => setLayout(true);
